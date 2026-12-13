@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   type CSSProperties,
@@ -19,17 +20,6 @@ export interface PeerVideoProps
   onPlayError?: (error: unknown) => void;
   /** Optional ref to the underlying `<video>` element. */
   ref?: Ref<HTMLVideoElement>;
-}
-
-function assignRef<T>(ref: Ref<T> | undefined, value: T | null): void {
-  if (!ref) {
-    return;
-  }
-  if (typeof ref === "function") {
-    ref(value);
-  } else {
-    (ref as { current: T | null }).current = value;
-  }
 }
 
 /**
@@ -53,6 +43,34 @@ export function PeerVideo({
   const onPlayErrorRef = useRef(onPlayError);
   onPlayErrorRef.current = onPlayError;
 
+  const mergedRef = useCallback(
+    (node: HTMLVideoElement | null) => {
+      internalRef.current = node;
+      if (!ref) {
+        return () => {
+          internalRef.current = null;
+        };
+      }
+      if (typeof ref === "function") {
+        const cleanup = ref(node);
+        return () => {
+          internalRef.current = null;
+          if (typeof cleanup === "function") {
+            cleanup();
+          } else {
+            ref(null);
+          }
+        };
+      }
+      (ref as { current: HTMLVideoElement | null }).current = node;
+      return () => {
+        internalRef.current = null;
+        (ref as { current: HTMLVideoElement | null }).current = null;
+      };
+    },
+    [ref],
+  );
+
   useEffect(() => {
     const el = internalRef.current;
     if (!el) {
@@ -72,16 +90,21 @@ export function PeerVideo({
       el.srcObject = stream;
     }
 
+    let disposed = false;
+
     if (stream && autoPlay && typeof el.play === "function") {
       const playPromise = el.play();
       if (playPromise && typeof playPromise.catch === "function") {
         playPromise.catch((err: unknown) => {
-          onPlayErrorRef.current?.(err);
+          if (!disposed && el.srcObject === stream) {
+            onPlayErrorRef.current?.(err);
+          }
         });
       }
     }
 
     return () => {
+      disposed = true;
       if (el.srcObject === stream) {
         el.srcObject = null;
       }
@@ -99,10 +122,7 @@ export function PeerVideo({
   return (
     <video
       {...videoProps}
-      ref={(node) => {
-        internalRef.current = node;
-        assignRef(ref, node);
-      }}
+      ref={mergedRef}
       autoPlay={autoPlay}
       playsInline={playsInline}
       muted={muted}

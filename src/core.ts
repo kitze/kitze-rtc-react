@@ -168,13 +168,31 @@ export function normalizeIceServersResponse(raw: unknown): IceServersResponse {
     }
     const candidate = item as Record<string, unknown>;
     const urls = candidate["urls"];
-    if (
-      typeof urls === "string" ||
-      (Array.isArray(urls) && urls.every((u) => typeof u === "string"))
-    ) {
+    let normalizedUrls: string | string[] | null = null;
+    if (typeof urls === "string") {
+      const trimmed = urls.trim();
+      if (trimmed.length > 0) {
+        normalizedUrls = trimmed;
+      }
+    } else if (Array.isArray(urls) && urls.length > 0) {
+      const trimmedList: string[] = [];
+      let allValid = true;
+      for (const u of urls) {
+        if (typeof u !== "string" || u.trim().length === 0) {
+          allValid = false;
+          break;
+        }
+        trimmedList.push(u.trim());
+      }
+      if (allValid && trimmedList.length > 0) {
+        normalizedUrls = trimmedList;
+      }
+    }
+
+    if (normalizedUrls !== null) {
       iceServers.push(
         normalizeIceServer({
-          urls: urls as string | string[],
+          urls: normalizedUrls,
           username:
             typeof candidate["username"] === "string"
               ? candidate["username"]
@@ -188,19 +206,16 @@ export function normalizeIceServersResponse(raw: unknown): IceServersResponse {
     }
   }
 
-  const finalServers =
-    iceServers.length > 0 ? iceServers : [...DEFAULT_ICE_SERVERS];
-  const explicitHasTurn =
-    typeof obj["hasTurn"] === "boolean" ? obj["hasTurn"] : undefined;
+  const usedFallback = iceServers.length === 0;
+  const finalServers = usedFallback ? [...DEFAULT_ICE_SERVERS] : iceServers;
   const source = typeof obj["source"] === "string" ? obj["source"] : undefined;
 
   return {
     iceServers: finalServers,
-    hasTurn:
-      explicitHasTurn ?? (source === "cloudflare" || hasTurnUrl(finalServers)),
+    hasTurn: usedFallback ? false : hasTurnUrl(finalServers),
     ttlSeconds:
       typeof obj["ttlSeconds"] === "number" ? obj["ttlSeconds"] : undefined,
-    source,
+    source: usedFallback ? (source ?? "fallback") : source,
     expiresAt:
       typeof obj["expiresAt"] === "string" ? obj["expiresAt"] : undefined,
   };
@@ -235,7 +250,7 @@ export function toIceCandidateInit(
   if (typeof obj["candidate"] !== "string") {
     return null;
   }
-  return {
+  const init: RTCIceCandidateInit = {
     candidate: obj["candidate"],
     sdpMid:
       typeof obj["sdpMid"] === "string" || obj["sdpMid"] === null
@@ -246,6 +261,28 @@ export function toIceCandidateInit(
         ? obj["sdpMLineIndex"]
         : undefined,
   };
+  if (
+    typeof obj["usernameFragment"] === "string" ||
+    obj["usernameFragment"] === null
+  ) {
+    init.usernameFragment = obj["usernameFragment"];
+  }
+  return init;
+}
+
+export function extractIceUfrags(sdp?: string | null): Set<string> {
+  const ufrags = new Set<string>();
+  if (!sdp) {
+    return ufrags;
+  }
+  const regex = /^a=ice-ufrag:(\S+)/gmu;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(sdp)) !== null) {
+    if (match[1]) {
+      ufrags.add(match[1]);
+    }
+  }
+  return ufrags;
 }
 
 export function extractDtlsFingerprint(sdp?: string | null): string | null {
@@ -380,6 +417,100 @@ export function createHttpRtcSignalingAdapter(
   const leavePath =
     paths?.leave ?? ((roomId: string) => `/rooms/${encodeURIComponent(roomId)}/leave`);
 
+  const resolvedEventSourceFactory =
+    eventSourceFactory ??
+    (typeof EventSource !== "undefined"
+      ? (u: string, init?: EventSourceInit) => new EventSource(u, init)
+      : null);
+
+  const subscribeImpl: RtcSignalingAdapter["subscribe"] = resolvedEventSourceFactory
+    ? (
+        roomId: string,
+        onSignal: (signal: RtcSignal) => void,
+        subOptions?: RtcSubscribeOptions,
+      ): (() => void) => {
+        let closed = false;
+        let lastSeq = subOptions?.afterSeq ?? 0;
+        let activeSource: EventSource | null = null;
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const buildUrl = () => {
+          const target = joinUrl(baseUrl, streamPath(roomId));
+          const params: string[] = [];
+          const uid = subOptions?.userId ?? defaultUserId;
+          if (uid) {
+            params.push(`userId=${encodeURIComponent(uid)}`);
+          }
+          if (lastSeq > 0) {
+            params.push(`afterSeq=${encodeURIComponent(String(lastSeq))}`);
+          }
+          if (params.length === 0) {
+            return target;
+          }
+          return `${target}${target.includes("?") ? "&" : "?"}${params.join("&")}`;
+        };
+
+        const connect = () => {
+          if (closed) {
+            return;
+          }
+          const source = resolvedEventSourceFactory(buildUrl(), {
+            withCredentials,
+          });
+          activeSource = source;
+
+          const handleMessage = (event: Event) => {
+            if (closed || activeSource !== source) {
+              return;
+            }
+            const rawData = (event as MessageEvent<string>).data;
+            if (typeof rawData !== "string") {
+              return;
+            }
+            try {
+              const parsed = parseSignalPayload(JSON.parse(rawData));
+              if (!parsed) {
+                return;
+              }
+              if (typeof parsed.seq === "number" && parsed.seq > lastSeq) {
+                lastSeq = parsed.seq;
+              }
+              onSignal(parsed);
+            } catch {
+              // Ignore malformed SSE event payload.
+            }
+          };
+
+          const handleError = (event: Event) => {
+            if (closed || activeSource !== source) {
+              return;
+            }
+            subOptions?.onError?.(event);
+            source.close();
+            activeSource = null;
+            retryTimer = setTimeout(connect, streamRetryMs);
+          };
+
+          source.addEventListener("signal", handleMessage);
+          source.addEventListener("message", handleMessage);
+          source.addEventListener("error", handleError);
+        };
+
+        connect();
+
+        return () => {
+          closed = true;
+          if (retryTimer !== undefined) {
+            clearTimeout(retryTimer);
+          }
+          if (activeSource) {
+            activeSource.close();
+            activeSource = null;
+          }
+        };
+      }
+    : undefined;
+
   return {
     async getIceServers(signal?: AbortSignal): Promise<IceServersResponse> {
       const response = await fetchFn(joinUrl(baseUrl, icePath), {
@@ -424,99 +555,7 @@ export function createHttpRtcSignalingAdapter(
       }
     },
 
-    subscribe(
-      roomId: string,
-      onSignal: (signal: RtcSignal) => void,
-      subOptions?: RtcSubscribeOptions,
-    ): () => void {
-      const factory =
-        eventSourceFactory ??
-        (typeof EventSource !== "undefined"
-          ? (u: string, init?: EventSourceInit) => new EventSource(u, init)
-          : null);
-
-      if (!factory) {
-        return () => {};
-      }
-
-      let closed = false;
-      let lastSeq = subOptions?.afterSeq ?? 0;
-      let activeSource: EventSource | null = null;
-      let retryTimer: ReturnType<typeof setTimeout> | undefined;
-
-      const buildUrl = () => {
-        const target = joinUrl(baseUrl, streamPath(roomId));
-        const params: string[] = [];
-        const uid = subOptions?.userId ?? defaultUserId;
-        if (uid) {
-          params.push(`userId=${encodeURIComponent(uid)}`);
-        }
-        if (lastSeq > 0) {
-          params.push(`afterSeq=${encodeURIComponent(String(lastSeq))}`);
-        }
-        if (params.length === 0) {
-          return target;
-        }
-        return `${target}${target.includes("?") ? "&" : "?"}${params.join("&")}`;
-      };
-
-      const connect = () => {
-        if (closed) {
-          return;
-        }
-        const source = factory(buildUrl(), { withCredentials });
-        activeSource = source;
-
-        const handleMessage = (event: Event) => {
-          if (closed || activeSource !== source) {
-            return;
-          }
-          const rawData = (event as MessageEvent<string>).data;
-          if (typeof rawData !== "string") {
-            return;
-          }
-          try {
-            const parsed = parseSignalPayload(JSON.parse(rawData));
-            if (!parsed) {
-              return;
-            }
-            if (typeof parsed.seq === "number" && parsed.seq > lastSeq) {
-              lastSeq = parsed.seq;
-            }
-            onSignal(parsed);
-          } catch {
-            // Ignore malformed SSE event payload.
-          }
-        };
-
-        const handleError = (event: Event) => {
-          if (closed || activeSource !== source) {
-            return;
-          }
-          subOptions?.onError?.(event);
-          source.close();
-          activeSource = null;
-          retryTimer = setTimeout(connect, streamRetryMs);
-        };
-
-        source.addEventListener("signal", handleMessage);
-        source.addEventListener("message", handleMessage);
-        source.addEventListener("error", handleError);
-      };
-
-      connect();
-
-      return () => {
-        closed = true;
-        if (retryTimer !== undefined) {
-          clearTimeout(retryTimer);
-        }
-        if (activeSource) {
-          activeSource.close();
-          activeSource = null;
-        }
-      };
-    },
+    ...(subscribeImpl ? { subscribe: subscribeImpl } : {}),
 
     async pollSignals(
       roomId: string,
@@ -571,7 +610,7 @@ export function createHttpRtcSignalingAdapter(
       roomId: string,
       participant?: Partial<RtcParticipant>,
     ): Promise<void> {
-      await fetchFn(joinUrl(baseUrl, heartbeatPath(roomId)), {
+      const response = await fetchFn(joinUrl(baseUrl, heartbeatPath(roomId)), {
         method: "POST",
         credentials,
         keepalive: true,
@@ -584,11 +623,16 @@ export function createHttpRtcSignalingAdapter(
           ...(participant ?? {}),
         }),
       });
+      if (!response.ok) {
+        throw new Error(
+          `Failed to send RTC heartbeat (HTTP ${response.status}).`,
+        );
+      }
     },
 
     async leave(roomId: string, userId?: string): Promise<void> {
       const uid = userId ?? defaultUserId;
-      await fetchFn(joinUrl(baseUrl, leavePath(roomId)), {
+      const response = await fetchFn(joinUrl(baseUrl, leavePath(roomId)), {
         method: "POST",
         credentials,
         keepalive: true,
@@ -598,6 +642,9 @@ export function createHttpRtcSignalingAdapter(
         },
         body: JSON.stringify(uid ? { userId: uid } : {}),
       });
+      if (!response.ok) {
+        throw new Error(`Failed to leave RTC room (HTTP ${response.status}).`);
+      }
     },
   };
 }

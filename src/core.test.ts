@@ -4,6 +4,7 @@ import {
   DEFAULT_ICE_SERVERS,
   createHttpRtcSignalingAdapter,
   extractDtlsFingerprint,
+  extractIceUfrags,
   hasDifferentDtlsFingerprint,
   isOfferer,
   isPolitePeer,
@@ -181,5 +182,95 @@ describe("@kitze/rtc-react/core", () => {
     );
 
     vi.useRealTimers();
+  });
+
+  it("never reports hasTurn=true on fallback or empty/invalid ICE URL entries", () => {
+    const emptyCloudflare = normalizeIceServersResponse({
+      source: "cloudflare",
+      iceServers: [],
+    });
+    expect(emptyCloudflare.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(emptyCloudflare.hasTurn).toBe(false);
+
+    const explicitFlagEmpty = normalizeIceServersResponse({
+      hasTurn: true,
+      iceServers: [],
+    });
+    expect(explicitFlagEmpty.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(explicitFlagEmpty.hasTurn).toBe(false);
+
+    const emptyUrlArray = normalizeIceServersResponse({
+      iceServers: [{ urls: [] }, { urls: "" }, { urls: ["  "] }],
+    });
+    expect(emptyUrlArray.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(emptyUrlArray.hasTurn).toBe(false);
+
+    const stunOnly = normalizeIceServersResponse({
+      source: "cloudflare",
+      hasTurn: true,
+      iceServers: [{ urls: "stun:stun.example.com:3478" }],
+    });
+    expect(stunOnly.iceServers).toEqual([
+      { urls: "stun:stun.example.com:3478" },
+    ]);
+    expect(stunOnly.hasTurn).toBe(false);
+  });
+
+  it("preserves usernameFragment in toIceCandidateInit and extracts ice-ufrag from SDP", () => {
+    expect(
+      toIceCandidateInit({
+        candidate: "candidate:1",
+        sdpMid: "0",
+        sdpMLineIndex: 0,
+        usernameFragment: "ufrag123",
+      }),
+    ).toEqual({
+      candidate: "candidate:1",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "ufrag123",
+    });
+
+    const ufrags = extractIceUfrags(
+      "v=0\na=ice-ufrag:alpha\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=ice-ufrag:beta\n",
+    );
+    expect(Array.from(ufrags)).toEqual(["alpha", "beta"]);
+  });
+
+  it("omits subscribe() when EventSource is unavailable so callers fall back to polling", () => {
+    const originalEventSource = globalThis.EventSource;
+    // @ts-expect-error simulating environment without EventSource
+    delete globalThis.EventSource;
+    try {
+      const adapter = createHttpRtcSignalingAdapter("/api/rtc", {
+        fetchFn: vi.fn(),
+      });
+      expect(adapter.subscribe).toBeUndefined();
+      expect(typeof adapter.pollSignals).toBe("function");
+    } finally {
+      globalThis.EventSource = originalEventSource;
+    }
+  });
+
+  it("rejects heartbeat() and leave() on non-OK HTTP statuses and resolves on 200/204", async () => {
+    for (const status of [403, 429, 500]) {
+      const fetchFail = vi.fn(async () => new Response(null, { status }));
+      const adapter = createHttpRtcSignalingAdapter("/api/rtc", {
+        fetchFn: fetchFail,
+      });
+      await expect(adapter.heartbeat?.("room-1")).rejects.toThrow(
+        `HTTP ${status}`,
+      );
+      await expect(adapter.leave?.("room-1")).rejects.toThrow(`HTTP ${status}`);
+    }
+
+    for (const status of [200, 204]) {
+      const fetchOk = vi.fn(async () => new Response(null, { status }));
+      const adapter = createHttpRtcSignalingAdapter("/api/rtc", {
+        fetchFn: fetchOk,
+      });
+      await expect(adapter.heartbeat?.("room-1")).resolves.toBeUndefined();
+      await expect(adapter.leave?.("room-1")).resolves.toBeUndefined();
+    }
   });
 });

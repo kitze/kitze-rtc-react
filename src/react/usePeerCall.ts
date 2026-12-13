@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   DEFAULT_ICE_SERVERS,
+  extractIceUfrags,
   hasDifferentDtlsFingerprint,
   isIceSignalKind,
   isPolitePeer,
   toIceCandidateInit,
   toSdpInit,
+  type IceServersResponse,
   type PeerCallState,
   type RtcSignal,
   type RtcSignalingAdapter,
@@ -54,6 +56,42 @@ export interface UsePeerCallReturn {
   replaceAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
 }
 
+const MAX_PROCESSED_SIGNAL_IDS = 1_000;
+const ICE_EXPIRY_SAFETY_MARGIN_MS = 30_000;
+const DEFAULT_ICE_CACHE_TTL_MS = 5 * 60_000;
+
+interface CachedIceConfig {
+  adapter: RtcSignalingAdapter;
+  iceServers: RTCIceServer[];
+  hasTurn: boolean;
+  expiresAtMs: number;
+}
+
+interface CallSession {
+  readonly gen: number;
+  readonly roomId: string;
+  readonly localUserId: string;
+  readonly remotePeerId: string;
+  readonly adapter: RtcSignalingAdapter;
+  readonly isPolite: boolean;
+  readonly abortController: AbortController;
+  started: boolean;
+  lastSeq: number;
+  processedSignalIds: Set<string>;
+  processedSignalOrder: string[];
+  signalQueue: Promise<void>;
+  initPcPromise: Promise<RTCPeerConnection | null> | null;
+  offerInFlight: Promise<void> | null;
+  offerInFlightIsRestart: boolean;
+  negotiationScheduled: boolean;
+  pendingOfferRestart: boolean;
+  pendingOfferNeeded: boolean;
+  iceRestartInProgress: boolean;
+  iceRetried: boolean;
+  ignoredOfferUfrags: Set<string>;
+  staleRemoteUfrags: Set<string>;
+}
+
 function createMediaStream(tracks: MediaStreamTrack[] = []): MediaStream {
   if (typeof MediaStream !== "undefined") {
     return new MediaStream(tracks);
@@ -92,11 +130,72 @@ function isPeerClosed(pc: RTCPeerConnection): boolean {
   return pc.signalingState === "closed";
 }
 
+function isPeerStable(pc: RTCPeerConnection): boolean {
+  return pc.signalingState === "stable";
+}
+
 function wrapIceCandidate(init: RTCIceCandidateInit): RTCIceCandidateInit {
   if (typeof RTCIceCandidate === "function") {
     return new RTCIceCandidate(init);
   }
   return init;
+}
+
+function hasTurnInServers(servers: readonly RTCIceServer[]): boolean {
+  for (const server of servers) {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    for (const url of urls) {
+      if (typeof url === "string" && /^turns?:/i.test(url.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function computeIceExpiresAtMs(
+  fetched: IceServersResponse,
+  nowMs: number,
+): number {
+  if (fetched.expiresAt) {
+    const parsed = Date.parse(fetched.expiresAt);
+    if (Number.isFinite(parsed)) {
+      const remaining = parsed - nowMs;
+      const margin = Math.min(
+        ICE_EXPIRY_SAFETY_MARGIN_MS,
+        Math.max(0, Math.floor(remaining * 0.1)),
+      );
+      return parsed - margin;
+    }
+  }
+  if (
+    typeof fetched.ttlSeconds === "number" &&
+    Number.isFinite(fetched.ttlSeconds) &&
+    fetched.ttlSeconds > 0
+  ) {
+    const ttlMs = fetched.ttlSeconds * 1_000;
+    const margin = Math.min(
+      ICE_EXPIRY_SAFETY_MARGIN_MS,
+      Math.floor(ttlMs * 0.1),
+    );
+    return nowMs + ttlMs - margin;
+  }
+  return nowMs + DEFAULT_ICE_CACHE_TTL_MS;
+}
+
+function recordProcessedSignalId(session: CallSession, id: string): boolean {
+  if (session.processedSignalIds.has(id)) {
+    return false;
+  }
+  session.processedSignalIds.add(id);
+  session.processedSignalOrder.push(id);
+  if (session.processedSignalOrder.length > MAX_PROCESSED_SIGNAL_IDS) {
+    const oldest = session.processedSignalOrder.shift();
+    if (oldest !== undefined) {
+      session.processedSignalIds.delete(oldest);
+    }
+  }
+  return true;
 }
 
 /**
@@ -133,22 +232,28 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
   const [error, setError] = useState<Error | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const audioSenderRef = useRef<RTCRtpSender | null>(null);
+  const videoSenderRef = useRef<RTCRtpSender | null>(null);
   const activeRef = useRef(false);
   const mountedRef = useRef(true);
+  const callGenRef = useRef(0);
+  const sessionRef = useRef<CallSession | null>(null);
   const makingOfferRef = useRef(false);
-  const iceRetriedRef = useRef(false);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const remoteTracksRef = useRef<Map<string, MediaStreamTrack>>(new Map());
-  const processedSignalIdsRef = useRef<Set<string>>(new Set());
-  const lastSeqRef = useRef(0);
-  const signalQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const iceConfigRef = useRef<{
-    iceServers: RTCIceServer[];
-    hasTurn: boolean;
-  } | null>(null);
+  const remoteTrackCleanupsRef = useRef<Map<string, () => void>>(new Map());
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const iceConfigRef = useRef<CachedIceConfig | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sendOfferRef = useRef<
+    (
+      session: CallSession,
+      pc: RTCPeerConnection,
+      offerOptions?: RTCOfferOptions,
+    ) => Promise<void>
+  >(async () => {});
 
   const latestRef = useRef({
     roomId,
@@ -177,6 +282,15 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
     onError,
   };
 
+  const isCurrentSession = useCallback((session: CallSession): boolean => {
+    return (
+      mountedRef.current &&
+      activeRef.current &&
+      sessionRef.current === session &&
+      callGenRef.current === session.gen
+    );
+  }, []);
+
   const updateCallState = useCallback((next: PeerCallState) => {
     if (!mountedRef.current) {
       return;
@@ -193,18 +307,50 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
     latestRef.current.onError?.(err);
   }, []);
 
+  const invokeAdapter = useCallback(
+    async (
+      fn: () => Promise<void> | void,
+      opts?: { report?: boolean },
+    ): Promise<void> => {
+      try {
+        await fn();
+      } catch (caught) {
+        if (opts?.report) {
+          reportError(caught);
+        }
+      }
+    },
+    [reportError],
+  );
+
+  const clearRemoteTrackListeners = useCallback(() => {
+    for (const cleanup of remoteTrackCleanupsRef.current.values()) {
+      try {
+        cleanup();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    remoteTrackCleanupsRef.current.clear();
+  }, []);
+
   const closePeerConnection = useCallback(() => {
     const pc = pcRef.current;
     pcRef.current = null;
+    audioSenderRef.current = null;
+    videoSenderRef.current = null;
     makingOfferRef.current = false;
     pendingIceRef.current = [];
+    clearRemoteTrackListeners();
     remoteTracksRef.current.clear();
+    remoteStreamRef.current = null;
 
     if (pc) {
       pc.onicecandidate = null;
       pc.ontrack = null;
       pc.onconnectionstatechange = null;
       pc.oniceconnectionstatechange = null;
+      pc.onnegotiationneeded = null;
       try {
         pc.close();
       } catch {
@@ -214,290 +360,724 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
     if (mountedRef.current) {
       setRemoteStream(null);
     }
-  }, []);
+  }, [clearRemoteTrackListeners]);
 
   const stopTransport = useCallback(() => {
-    if (unsubscribeRef.current) {
-      unsubscribeRef.current();
-      unsubscribeRef.current = null;
+    const unsub = unsubscribeRef.current;
+    unsubscribeRef.current = null;
+    if (unsub) {
+      try {
+        unsub();
+      } catch (caught) {
+        reportError(caught);
+      }
     }
     if (pollTimerRef.current !== null) {
-      clearInterval(pollTimerRef.current);
+      clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     if (heartbeatTimerRef.current !== null) {
       clearInterval(heartbeatTimerRef.current);
       heartbeatTimerRef.current = null;
     }
-  }, []);
+  }, [reportError]);
 
-  const resolveIceConfig = useCallback(async () => {
-    if (latestRef.current.staticIceServers) {
-      const hasTurnStatic = latestRef.current.staticIceServers.some((s) => {
-        const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
-        return urls.some((u) => /^turns?:/i.test(u));
-      });
-      if (mountedRef.current) {
-        setHasTurn(hasTurnStatic);
-      }
-      return {
-        iceServers: latestRef.current.staticIceServers,
-        hasTurn: hasTurnStatic,
-      };
-    }
-
-    if (iceConfigRef.current) {
-      return iceConfigRef.current;
-    }
-
-    if (latestRef.current.adapter.getIceServers) {
-      try {
-        const fetched = await latestRef.current.adapter.getIceServers();
-        iceConfigRef.current = {
-          iceServers:
-            fetched.iceServers.length > 0
-              ? fetched.iceServers
-              : [...DEFAULT_ICE_SERVERS],
-          hasTurn: fetched.hasTurn,
-        };
-        if (mountedRef.current) {
-          setHasTurn(fetched.hasTurn);
+  const teardownLocal = useCallback(
+    (nextState?: PeerCallState): CallSession | null => {
+      const prevSession = sessionRef.current;
+      callGenRef.current += 1;
+      activeRef.current = false;
+      sessionRef.current = null;
+      if (prevSession) {
+        try {
+          prevSession.abortController.abort();
+        } catch {
+          // ignore abort errors
         }
-        return iceConfigRef.current;
-      } catch {
-        // Fallback to public STUN if TURN issuer is unreachable.
       }
-    }
-
-    const fallback = {
-      iceServers: [...DEFAULT_ICE_SERVERS],
-      hasTurn: false,
-    };
-    iceConfigRef.current = fallback;
-    if (mountedRef.current) {
-      setHasTurn(false);
-    }
-    return fallback;
-  }, []);
-
-  const attachLocalTracks = useCallback((pc: RTCPeerConnection) => {
-    const stream = latestRef.current.localStream;
-    const screen = latestRef.current.screenTrack;
-    const audioTrack = stream?.getAudioTracks()[0] ?? null;
-    const videoTrack = screen ?? stream?.getVideoTracks()[0] ?? null;
-
-    const existingSenders =
-      typeof pc.getSenders === "function" ? pc.getSenders() : [];
-    const hasAudioSender = existingSenders.some(
-      (s) => s.track?.kind === "audio",
-    );
-    const hasVideoSender = existingSenders.some(
-      (s) => s.track?.kind === "video",
-    );
-
-    if (audioTrack && !hasAudioSender) {
-      pc.addTrack(audioTrack, stream ?? createMediaStream([audioTrack]));
-    }
-    if (videoTrack && !hasVideoSender) {
-      pc.addTrack(videoTrack, stream ?? createMediaStream([videoTrack]));
-    }
-  }, []);
-
-  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
-    const queued = pendingIceRef.current.splice(0);
-    for (const candidate of queued) {
-      if (pc.signalingState === "closed") {
-        break;
-      }
-      await pc.addIceCandidate(wrapIceCandidate(candidate));
-    }
-  }, []);
-
-  const sendOfferInternal = useCallback(
-    async (pc: RTCPeerConnection, offerOptions?: RTCOfferOptions) => {
-      const peerId = latestRef.current.remotePeerId;
-      if (!peerId || isPeerClosed(pc)) {
-        return;
-      }
-      makingOfferRef.current = true;
-      updateCallState(offerOptions?.iceRestart ? "reconnecting" : "connecting");
       try {
-        const offer = offerOptions
-          ? await pc.createOffer(offerOptions)
-          : await pc.createOffer();
-        if (pcRef.current !== pc || isPeerClosed(pc)) {
-          return;
-        }
-        await pc.setLocalDescription(offer);
-        await latestRef.current.adapter.sendSignal(latestRef.current.roomId, {
-          toId: peerId,
-          kind: "offer",
-          payload: {
-            type: offer.type,
-            sdp: offer.sdp ?? "",
-          },
-        });
-      } catch (caught) {
-        reportError(caught);
-        updateCallState("failed");
+        stopTransport();
       } finally {
-        makingOfferRef.current = false;
+        closePeerConnection();
       }
+      if (nextState !== undefined) {
+        updateCallState(nextState);
+      }
+      return prevSession;
     },
-    [reportError, updateCallState],
+    [closePeerConnection, stopTransport, updateCallState],
   );
 
-  const ensurePeerConnection = useCallback(async (): Promise<RTCPeerConnection> => {
-    if (pcRef.current && pcRef.current.signalingState !== "closed") {
-      return pcRef.current;
-    }
+  const resolveIceConfig = useCallback(
+    async (
+      session: CallSession,
+    ): Promise<{ iceServers: RTCIceServer[]; hasTurn: boolean } | null> => {
+      if (latestRef.current.staticIceServers) {
+        const hasTurnStatic = hasTurnInServers(
+          latestRef.current.staticIceServers,
+        );
+        if (isCurrentSession(session)) {
+          setHasTurn(hasTurnStatic);
+        }
+        return {
+          iceServers: latestRef.current.staticIceServers,
+          hasTurn: hasTurnStatic,
+        };
+      }
 
-    const ice = await resolveIceConfig();
-    const factory =
-      latestRef.current.peerConnectionFactory ??
-      ((config: RTCConfiguration) => new RTCPeerConnection(config));
+      const cached = iceConfigRef.current;
+      if (
+        cached &&
+        cached.adapter === session.adapter &&
+        Date.now() < cached.expiresAtMs
+      ) {
+        if (isCurrentSession(session)) {
+          setHasTurn(cached.hasTurn);
+        }
+        return {
+          iceServers: cached.iceServers,
+          hasTurn: cached.hasTurn,
+        };
+      }
 
-    const pc = factory({ iceServers: ice.iceServers });
-    pcRef.current = pc;
-    pendingIceRef.current = [];
-    remoteTracksRef.current.clear();
+      if (session.adapter.getIceServers) {
+        try {
+          const fetched = await session.adapter.getIceServers(
+            session.abortController.signal,
+          );
+          if (!isCurrentSession(session)) {
+            return null;
+          }
+          const resolvedServers =
+            fetched.iceServers.length > 0
+              ? fetched.iceServers
+              : [...DEFAULT_ICE_SERVERS];
+          const resolvedHasTurn =
+            fetched.iceServers.length > 0 &&
+            (fetched.hasTurn || hasTurnInServers(resolvedServers));
+          const nowMs = Date.now();
+          iceConfigRef.current = {
+            adapter: session.adapter,
+            iceServers: resolvedServers,
+            hasTurn: resolvedHasTurn,
+            expiresAtMs: computeIceExpiresAtMs(fetched, nowMs),
+          };
+          setHasTurn(resolvedHasTurn);
+          return {
+            iceServers: resolvedServers,
+            hasTurn: resolvedHasTurn,
+          };
+        } catch {
+          // Do not permanently cache a transient fallback failure so subsequent
+          // connections can recover once the ICE issuer becomes reachable.
+          if (iceConfigRef.current?.adapter === session.adapter) {
+            iceConfigRef.current = null;
+          }
+          if (!isCurrentSession(session)) {
+            return null;
+          }
+        }
+      }
 
-    attachLocalTracks(pc);
+      const fallback = {
+        iceServers: [...DEFAULT_ICE_SERVERS],
+        hasTurn: false,
+      };
+      if (isCurrentSession(session)) {
+        setHasTurn(false);
+      }
+      return fallback;
+    },
+    [isCurrentSession],
+  );
 
-    pc.onicecandidate = (event) => {
-      if (!event.candidate || !latestRef.current.remotePeerId) {
+  const findSender = useCallback(
+    (pc: RTCPeerConnection, kind: "audio" | "video"): RTCRtpSender | null => {
+      const senders =
+        typeof pc.getSenders === "function" ? pc.getSenders() : [];
+      const cached =
+        kind === "audio" ? audioSenderRef.current : videoSenderRef.current;
+      if (cached) {
+        if (senders.length === 0 || senders.includes(cached)) {
+          return cached;
+        }
+      }
+
+      if (typeof pc.getTransceivers === "function") {
+        const transceivers = pc.getTransceivers();
+        for (const transceiver of transceivers) {
+          const tKind =
+            transceiver.sender?.track?.kind ??
+            transceiver.receiver?.track?.kind ??
+            (transceiver as { kind?: string }).kind;
+          if (tKind === kind && transceiver.sender) {
+            if (kind === "audio") {
+              audioSenderRef.current = transceiver.sender;
+            } else {
+              videoSenderRef.current = transceiver.sender;
+            }
+            return transceiver.sender;
+          }
+        }
+      }
+
+      const byTrack = senders.find((s) => s.track?.kind === kind) ?? null;
+      if (byTrack) {
+        if (kind === "audio") {
+          audioSenderRef.current = byTrack;
+        } else {
+          videoSenderRef.current = byTrack;
+        }
+      }
+      return byTrack;
+    },
+    [],
+  );
+
+  const attachLocalTracks = useCallback(
+    (pc: RTCPeerConnection) => {
+      const stream = latestRef.current.localStream;
+      const screen = latestRef.current.screenTrack;
+      const audioTrack = stream?.getAudioTracks()[0] ?? null;
+      const videoTrack = screen ?? stream?.getVideoTracks()[0] ?? null;
+
+      const existingAudioSender = findSender(pc, "audio");
+      const existingVideoSender = findSender(pc, "video");
+
+      if (audioTrack && !existingAudioSender) {
+        const sender = pc.addTrack(
+          audioTrack,
+          stream ?? createMediaStream([audioTrack]),
+        );
+        if (sender) {
+          audioSenderRef.current = sender;
+        }
+      }
+      if (videoTrack && !existingVideoSender) {
+        const sender = pc.addTrack(
+          videoTrack,
+          stream ?? createMediaStream([videoTrack]),
+        );
+        if (sender) {
+          videoSenderRef.current = sender;
+        }
+      }
+    },
+    [findSender],
+  );
+
+  const flushPendingIce = useCallback(
+    async (session: CallSession, pc: RTCPeerConnection) => {
+      const remoteUfrags = extractIceUfrags(pc.remoteDescription?.sdp);
+      const queued = pendingIceRef.current.splice(0);
+      const toApply: RTCIceCandidateInit[] = [];
+      const toKeep: RTCIceCandidateInit[] = [];
+
+      for (const candidate of queued) {
+        const ufrag = candidate.usernameFragment;
+        if (
+          ufrag &&
+          (session.ignoredOfferUfrags.has(ufrag) ||
+            session.staleRemoteUfrags.has(ufrag))
+        ) {
+          continue;
+        }
+        if (ufrag && remoteUfrags.size > 0 && !remoteUfrags.has(ufrag)) {
+          toKeep.push(candidate);
+          continue;
+        }
+        toApply.push(candidate);
+      }
+
+      if (toKeep.length > 0) {
+        pendingIceRef.current.unshift(...toKeep);
+      }
+
+      for (const candidate of toApply) {
+        if (
+          !isCurrentSession(session) ||
+          pcRef.current !== pc ||
+          isPeerClosed(pc)
+        ) {
+          break;
+        }
+        try {
+          await pc.addIceCandidate(wrapIceCandidate(candidate));
+        } catch (caught) {
+          reportError(caught);
+        }
+      }
+    },
+    [isCurrentSession, reportError],
+  );
+
+  const sendOfferInternal = useCallback(
+    async (
+      session: CallSession,
+      pc: RTCPeerConnection,
+      offerOptions?: RTCOfferOptions,
+    ): Promise<void> => {
+      if (
+        !isCurrentSession(session) ||
+        pcRef.current !== pc ||
+        isPeerClosed(pc)
+      ) {
         return;
       }
-      const json =
-        typeof event.candidate.toJSON === "function"
-          ? event.candidate.toJSON()
-          : {
-              candidate: event.candidate.candidate,
-              sdpMid: event.candidate.sdpMid,
-              sdpMLineIndex: event.candidate.sdpMLineIndex,
-            };
-      void Promise.resolve(
-        latestRef.current.adapter.sendSignal(latestRef.current.roomId, {
-          toId: latestRef.current.remotePeerId,
-          kind: "ice",
-          payload: {
+
+      const isRestart = Boolean(offerOptions?.iceRestart);
+
+      if (session.offerInFlight) {
+        if (isRestart && !session.offerInFlightIsRestart) {
+          session.pendingOfferRestart = true;
+        } else if (!isRestart && !session.offerInFlightIsRestart) {
+          session.pendingOfferNeeded = true;
+        }
+        return session.offerInFlight;
+      }
+
+      if (!isRestart && pc.signalingState !== "stable") {
+        session.pendingOfferNeeded = true;
+        return;
+      }
+
+      makingOfferRef.current = true;
+      session.offerInFlightIsRestart = isRestart;
+      let offerPromise: Promise<void> | null = null;
+      offerPromise = (async () => {
+        updateCallState(isRestart ? "reconnecting" : "connecting");
+        try {
+          const offer = offerOptions
+            ? await pc.createOffer(offerOptions)
+            : await pc.createOffer();
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          if (!isRestart && pc.signalingState !== "stable") {
+            session.pendingOfferNeeded = true;
+            return;
+          }
+          await pc.setLocalDescription(offer);
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          await session.adapter.sendSignal(session.roomId, {
+            toId: session.remotePeerId,
+            kind: "offer",
+            payload: {
+              type: offer.type,
+              sdp: offer.sdp ?? "",
+            },
+          });
+        } catch (caught) {
+          if (
+            isCurrentSession(session) &&
+            pcRef.current === pc &&
+            !isPeerClosed(pc)
+          ) {
+            session.iceRestartInProgress = false;
+            reportError(caught);
+            updateCallState("failed");
+          }
+        } finally {
+          if (session.offerInFlight === offerPromise) {
+            session.offerInFlight = null;
+            session.offerInFlightIsRestart = false;
+            makingOfferRef.current = false;
+          }
+        }
+
+        if (
+          isCurrentSession(session) &&
+          pcRef.current === pc &&
+          !isPeerClosed(pc)
+        ) {
+          if (session.pendingOfferRestart) {
+            session.pendingOfferRestart = false;
+            session.pendingOfferNeeded = false;
+            await sendOfferRef.current(session, pc, { iceRestart: true });
+          } else if (
+            session.pendingOfferNeeded &&
+            pc.signalingState === "stable"
+          ) {
+            session.pendingOfferNeeded = false;
+            await sendOfferRef.current(session, pc);
+          }
+        }
+      })();
+
+      session.offerInFlight = offerPromise;
+      return offerPromise;
+    },
+    [isCurrentSession, reportError, updateCallState],
+  );
+
+  sendOfferRef.current = sendOfferInternal;
+
+  const scheduleNegotiation = useCallback(
+    (session: CallSession, pc: RTCPeerConnection) => {
+      if (
+        !isCurrentSession(session) ||
+        pcRef.current !== pc ||
+        isPeerClosed(pc)
+      ) {
+        return;
+      }
+      if (session.negotiationScheduled) {
+        return;
+      }
+      session.negotiationScheduled = true;
+      queueMicrotask(() => {
+        session.negotiationScheduled = false;
+        if (
+          !isCurrentSession(session) ||
+          pcRef.current !== pc ||
+          isPeerClosed(pc)
+        ) {
+          return;
+        }
+        if (pc.signalingState !== "stable" || session.offerInFlight) {
+          session.pendingOfferNeeded = true;
+          return;
+        }
+        void sendOfferRef.current(session, pc);
+      });
+    },
+    [isCurrentSession],
+  );
+
+  const ensurePeerConnection = useCallback(
+    async (session: CallSession): Promise<RTCPeerConnection | null> => {
+      if (!isCurrentSession(session)) {
+        return null;
+      }
+      if (pcRef.current && !isPeerClosed(pcRef.current)) {
+        return pcRef.current;
+      }
+      if (session.initPcPromise) {
+        return session.initPcPromise;
+      }
+
+      const initPromise = (async (): Promise<RTCPeerConnection | null> => {
+        const ice = await resolveIceConfig(session);
+        if (!ice || !isCurrentSession(session)) {
+          return null;
+        }
+        if (pcRef.current && !isPeerClosed(pcRef.current)) {
+          return pcRef.current;
+        }
+
+        const factory =
+          latestRef.current.peerConnectionFactory ??
+          ((config: RTCConfiguration) => new RTCPeerConnection(config));
+
+        const pc = factory({ iceServers: ice.iceServers });
+        if (!isCurrentSession(session)) {
+          try {
+            pc.close();
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+
+        pcRef.current = pc;
+        audioSenderRef.current = null;
+        videoSenderRef.current = null;
+        pendingIceRef.current = [];
+        clearRemoteTrackListeners();
+        remoteTracksRef.current.clear();
+        remoteStreamRef.current = null;
+
+        try {
+          attachLocalTracks(pc);
+        } catch (caught) {
+          closePeerConnection();
+          throw caught;
+        }
+
+        pc.onnegotiationneeded = () => {
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          // Avoid premature initial offers before start() finishes or from the
+          // polite peer before an initial description has been negotiated.
+          if (
+            !session.started ||
+            (pc.localDescription === null && pc.remoteDescription === null)
+          ) {
+            return;
+          }
+          scheduleNegotiation(session, pc);
+        };
+
+        pc.onicecandidate = (event) => {
+          if (
+            !event.candidate ||
+            !isCurrentSession(session) ||
+            pcRef.current !== pc
+          ) {
+            return;
+          }
+          const json =
+            typeof event.candidate.toJSON === "function"
+              ? event.candidate.toJSON()
+              : {
+                  candidate: event.candidate.candidate,
+                  sdpMid: event.candidate.sdpMid,
+                  sdpMLineIndex: event.candidate.sdpMLineIndex,
+                  usernameFragment: event.candidate.usernameFragment,
+                };
+          const payload: RTCIceCandidateInit = {
             candidate: json.candidate ?? "",
             sdpMid: json.sdpMid ?? null,
             sdpMLineIndex: json.sdpMLineIndex ?? null,
-          },
-        }),
-      ).catch(() => {
-        // Ignore transient ICE trickle network failures.
-      });
-    };
+            ...(json.usernameFragment !== undefined
+              ? { usernameFragment: json.usernameFragment }
+              : {}),
+          };
+          void invokeAdapter(() =>
+            session.adapter.sendSignal(session.roomId, {
+              toId: session.remotePeerId,
+              kind: "ice",
+              payload,
+            }),
+          );
+        };
 
-    pc.ontrack = (event) => {
-      if (pcRef.current !== pc) {
-        return;
-      }
-      if (event.streams && event.streams[0]) {
-        for (const track of event.streams[0].getTracks()) {
-          remoteTracksRef.current.set(track.id, track);
+        pc.ontrack = (event) => {
+          if (!isCurrentSession(session) || pcRef.current !== pc) {
+            return;
+          }
+          const incomingTracks: MediaStreamTrack[] = [];
+          if (event.track) {
+            incomingTracks.push(event.track);
+          }
+          if (event.streams && event.streams[0]) {
+            for (const t of event.streams[0].getTracks()) {
+              if (!incomingTracks.includes(t)) {
+                incomingTracks.push(t);
+              }
+            }
+          }
+          if (incomingTracks.length === 0) {
+            return;
+          }
+
+          let aggregate = remoteStreamRef.current;
+          if (!aggregate) {
+            aggregate = createMediaStream();
+            remoteStreamRef.current = aggregate;
+          }
+
+          for (const track of incomingTracks) {
+            if (remoteTracksRef.current.has(track.id)) {
+              continue;
+            }
+            remoteTracksRef.current.set(track.id, track);
+            aggregate.addTrack(track);
+
+            const handleTrackRemoved = () => {
+              if (pcRef.current !== pc) {
+                return;
+              }
+              remoteTracksRef.current.delete(track.id);
+              const cleanup = remoteTrackCleanupsRef.current.get(track.id);
+              if (cleanup) {
+                remoteTrackCleanupsRef.current.delete(track.id);
+                cleanup();
+              }
+              if (remoteStreamRef.current) {
+                remoteStreamRef.current.removeTrack(track);
+              }
+            };
+
+            if (typeof track.addEventListener === "function") {
+              track.addEventListener("ended", handleTrackRemoved);
+              remoteTrackCleanupsRef.current.set(track.id, () => {
+                track.removeEventListener?.("ended", handleTrackRemoved);
+              });
+            }
+          }
+
+          if (mountedRef.current) {
+            setRemoteStream(aggregate);
+          }
+        };
+
+        const handleFailure = () => {
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          if (session.iceRestartInProgress) {
+            // Coalesce duplicate iceConnectionState + connectionState failures
+            // belonging to the same recovery attempt.
+            return;
+          }
+          if (!session.iceRetried && !session.isPolite) {
+            session.iceRetried = true;
+            session.iceRestartInProgress = true;
+            updateCallState("reconnecting");
+            void sendOfferRef.current(session, pc, { iceRestart: true });
+            return;
+          }
+          updateCallState("failed");
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          const state = pc.iceConnectionState;
+          if (state === "connected" || state === "completed") {
+            session.iceRetried = false;
+            session.iceRestartInProgress = false;
+            // Prefer aggregate connectionState when DTLS is still connecting.
+            if (
+              typeof pc.connectionState !== "string" ||
+              pc.connectionState === "new" ||
+              pc.connectionState === "connected"
+            ) {
+              updateCallState("connected");
+            }
+          } else if (state === "checking") {
+            if (session.iceRestartInProgress && !session.offerInFlight) {
+              session.iceRestartInProgress = false;
+            }
+            if (!session.iceRetried) {
+              updateCallState("connecting");
+            }
+          } else if (state === "disconnected") {
+            updateCallState("reconnecting");
+          } else if (state === "failed") {
+            handleFailure();
+          } else if (state === "closed") {
+            updateCallState("disconnected");
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (
+            !isCurrentSession(session) ||
+            pcRef.current !== pc ||
+            isPeerClosed(pc)
+          ) {
+            return;
+          }
+          const state = pc.connectionState;
+          if (state === "connected") {
+            session.iceRetried = false;
+            session.iceRestartInProgress = false;
+            updateCallState("connected");
+          } else if (state === "connecting") {
+            if (session.iceRestartInProgress && !session.offerInFlight) {
+              session.iceRestartInProgress = false;
+            }
+            if (!session.iceRetried) {
+              updateCallState("connecting");
+            }
+          } else if (state === "disconnected") {
+            updateCallState("reconnecting");
+          } else if (state === "failed") {
+            handleFailure();
+          } else if (state === "closed") {
+            updateCallState("disconnected");
+          }
+        };
+
+        return pc;
+      })();
+
+      session.initPcPromise = initPromise;
+      try {
+        return await initPromise;
+      } finally {
+        if (session.initPcPromise === initPromise) {
+          session.initPcPromise = null;
         }
-        if (mountedRef.current) {
-          setRemoteStream(event.streams[0]);
+      }
+    },
+    [
+      attachLocalTracks,
+      clearRemoteTrackListeners,
+      closePeerConnection,
+      invokeAdapter,
+      isCurrentSession,
+      resolveIceConfig,
+      scheduleNegotiation,
+      updateCallState,
+    ],
+  );
+
+  const applyRemoteDescription = useCallback(
+    async (
+      session: CallSession,
+      pc: RTCPeerConnection,
+      desc: RTCSessionDescriptionInit,
+    ) => {
+      const prevUfrags = extractIceUfrags(pc.remoteDescription?.sdp);
+      const nextUfrags = extractIceUfrags(desc.sdp);
+      for (const oldUfrag of prevUfrags) {
+        if (!nextUfrags.has(oldUfrag)) {
+          session.staleRemoteUfrags.add(oldUfrag);
         }
-        return;
       }
-      if (event.track) {
-        remoteTracksRef.current.set(event.track.id, event.track);
-        const combined = createMediaStream(
-          Array.from(remoteTracksRef.current.values()),
-        );
-        if (mountedRef.current) {
-          setRemoteStream(combined);
-        }
+      for (const nextUfrag of nextUfrags) {
+        session.ignoredOfferUfrags.delete(nextUfrag);
+        session.staleRemoteUfrags.delete(nextUfrag);
       }
-    };
 
-    const handleFailure = () => {
-      if (pcRef.current !== pc || pc.signalingState === "closed") {
-        return;
-      }
-      if (!iceRetriedRef.current && !latestRef.current.isPolite) {
-        iceRetriedRef.current = true;
-        updateCallState("reconnecting");
-        void sendOfferInternal(pc, { iceRestart: true });
-        return;
-      }
-      updateCallState("failed");
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      if (pcRef.current !== pc || pc.signalingState === "closed") {
-        return;
-      }
-      const state = pc.iceConnectionState;
-      if (state === "connected" || state === "completed") {
-        iceRetriedRef.current = false;
-        updateCallState("connected");
-      } else if (state === "checking") {
-        updateCallState("connecting");
-      } else if (state === "disconnected") {
-        updateCallState("reconnecting");
-      } else if (state === "failed") {
-        handleFailure();
-      } else if (state === "closed") {
-        updateCallState("disconnected");
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (pcRef.current !== pc || pc.signalingState === "closed") {
-        return;
-      }
-      const state = pc.connectionState;
-      if (state === "connected") {
-        iceRetriedRef.current = false;
-        updateCallState("connected");
-      } else if (state === "connecting") {
-        updateCallState("connecting");
-      } else if (state === "disconnected") {
-        updateCallState("reconnecting");
-      } else if (state === "failed") {
-        handleFailure();
-      } else if (state === "closed") {
-        updateCallState("disconnected");
-      }
-    };
-
-    return pc;
-  }, [attachLocalTracks, resolveIceConfig, sendOfferInternal, updateCallState]);
+      await pc.setRemoteDescription(wrapSessionDescription(desc));
+    },
+    [],
+  );
 
   const handleIncomingSignal = useCallback(
-    (signal: RtcSignal) => {
-      const peerId = latestRef.current.remotePeerId;
-      if (!activeRef.current || !peerId) {
+    (session: CallSession, signal: RtcSignal) => {
+      if (!isCurrentSession(session)) {
         return;
       }
-      if (signal.fromId !== peerId) {
+      if (typeof signal.seq === "number" && signal.seq > session.lastSeq) {
+        session.lastSeq = signal.seq;
+      }
+      if (signal.fromId !== session.remotePeerId) {
         return;
       }
-      if (signal.toId && signal.toId !== latestRef.current.localUserId) {
+      if (signal.toId && signal.toId !== session.localUserId) {
         return;
       }
-      if (processedSignalIdsRef.current.has(signal.id)) {
+      if (!recordProcessedSignalId(session, signal.id)) {
         return;
-      }
-      processedSignalIdsRef.current.add(signal.id);
-      if (typeof signal.seq === "number" && signal.seq > lastSeqRef.current) {
-        lastSeqRef.current = signal.seq;
       }
 
-      // Serialize signaling operations per call so SDP & ICE apply in order.
-      signalQueueRef.current = signalQueueRef.current.then(async () => {
-        if (!activeRef.current) {
+      // Serialize signaling operations per session so SDP & ICE apply in order.
+      session.signalQueue = session.signalQueue.then(async () => {
+        if (!isCurrentSession(session)) {
           return;
         }
         try {
           if (signal.kind === "bye") {
-            closePeerConnection();
-            updateCallState("disconnected");
+            teardownLocal("disconnected");
             return;
           }
 
@@ -509,13 +1089,24 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
             let pc = pcRef.current;
             const offerCollision = Boolean(
               pc &&
-                (makingOfferRef.current ||
-                  pc.signalingState !== "stable"),
+                (makingOfferRef.current || pc.signalingState !== "stable"),
             );
 
             if (offerCollision) {
-              if (!latestRef.current.isPolite) {
-                // Impolite peer wins glare: ignore colliding remote offer.
+              if (!session.isPolite) {
+                // Impolite peer wins glare: ignore colliding remote offer and
+                // discard candidates belonging to its ICE generation.
+                const ignoredUfrags = extractIceUfrags(desc.sdp);
+                for (const ufrag of ignoredUfrags) {
+                  session.ignoredOfferUfrags.add(ufrag);
+                }
+                if (ignoredUfrags.size > 0) {
+                  pendingIceRef.current = pendingIceRef.current.filter(
+                    (c) =>
+                      !c.usernameFragment ||
+                      !ignoredUfrags.has(c.usernameFragment),
+                  );
+                }
                 return;
               }
               // Polite peer yields: rollback or recreate cleanly.
@@ -533,21 +1124,53 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
             } else if (
               pc &&
               (pc.signalingState === "closed" ||
-                hasDifferentDtlsFingerprint(pc.remoteDescription?.sdp, desc.sdp))
+                hasDifferentDtlsFingerprint(
+                  pc.remoteDescription?.sdp,
+                  desc.sdp,
+                ))
             ) {
               closePeerConnection();
               pc = null;
             }
 
-            pc = pc ?? (await ensurePeerConnection());
+            if (!isCurrentSession(session)) {
+              return;
+            }
+
+            pc = pc ?? (await ensurePeerConnection(session));
+            if (!pc || !isCurrentSession(session) || pcRef.current !== pc) {
+              return;
+            }
+
             updateCallState("connecting");
-            await pc.setRemoteDescription(wrapSessionDescription(desc));
-            await flushPendingIce(pc);
+            await applyRemoteDescription(session, pc, desc);
+            if (!isCurrentSession(session) || pcRef.current !== pc) {
+              return;
+            }
+
+            await flushPendingIce(session, pc);
+            if (
+              !isCurrentSession(session) ||
+              pcRef.current !== pc ||
+              isPeerClosed(pc)
+            ) {
+              return;
+            }
 
             const answer = await pc.createAnswer();
+            if (
+              !isCurrentSession(session) ||
+              pcRef.current !== pc ||
+              isPeerClosed(pc)
+            ) {
+              return;
+            }
             await pc.setLocalDescription(answer);
-            await latestRef.current.adapter.sendSignal(latestRef.current.roomId, {
-              toId: peerId,
+            if (!isCurrentSession(session) || pcRef.current !== pc) {
+              return;
+            }
+            await session.adapter.sendSignal(session.roomId, {
+              toId: session.remotePeerId,
               kind: "answer",
               payload: {
                 type: answer.type,
@@ -563,8 +1186,25 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
             if (!desc || !pc || pc.signalingState !== "have-local-offer") {
               return;
             }
-            await pc.setRemoteDescription(wrapSessionDescription(desc));
-            await flushPendingIce(pc);
+            await applyRemoteDescription(session, pc, desc);
+            if (!isCurrentSession(session) || pcRef.current !== pc) {
+              return;
+            }
+            if (session.iceRestartInProgress) {
+              session.iceRestartInProgress = false;
+            }
+            await flushPendingIce(session, pc);
+            if (
+              isCurrentSession(session) &&
+              pcRef.current === pc &&
+              !isPeerClosed(pc) &&
+              session.pendingOfferNeeded &&
+              isPeerStable(pc) &&
+              !session.offerInFlight
+            ) {
+              session.pendingOfferNeeded = false;
+              void sendOfferRef.current(session, pc);
+            }
             return;
           }
 
@@ -573,210 +1213,346 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
             if (!candidate) {
               return;
             }
-            const pc = await ensurePeerConnection();
+            const ufrag = candidate.usernameFragment;
+            if (
+              ufrag &&
+              (session.ignoredOfferUfrags.has(ufrag) ||
+                session.staleRemoteUfrags.has(ufrag))
+            ) {
+              return;
+            }
+            const pc = await ensurePeerConnection(session);
+            if (
+              !pc ||
+              !isCurrentSession(session) ||
+              pcRef.current !== pc ||
+              isPeerClosed(pc)
+            ) {
+              return;
+            }
             if (pc.remoteDescription) {
-              await pc.addIceCandidate(wrapIceCandidate(candidate));
+              const remoteUfrags = extractIceUfrags(pc.remoteDescription.sdp);
+              if (ufrag && remoteUfrags.size > 0 && !remoteUfrags.has(ufrag)) {
+                pendingIceRef.current.push(candidate);
+                return;
+              }
+              try {
+                await pc.addIceCandidate(wrapIceCandidate(candidate));
+              } catch (caught) {
+                reportError(caught);
+              }
             } else {
               pendingIceRef.current.push(candidate);
             }
           }
         } catch (caught) {
-          reportError(caught);
+          if (isCurrentSession(session)) {
+            reportError(caught);
+          }
         }
       });
     },
     [
+      applyRemoteDescription,
       closePeerConnection,
       ensurePeerConnection,
       flushPendingIce,
+      isCurrentSession,
       reportError,
+      teardownLocal,
       updateCallState,
     ],
   );
 
   const start = useCallback(async () => {
-    const peerId = latestRef.current.remotePeerId;
-    if (!latestRef.current.roomId || !peerId) {
+    const currentRoomId = latestRef.current.roomId;
+    const currentLocalUserId = latestRef.current.localUserId;
+    const currentRemotePeerId = latestRef.current.remotePeerId;
+    const currentAdapter = latestRef.current.adapter;
+    const currentIsPolite = latestRef.current.isPolite;
+
+    if (!currentRoomId || !currentRemotePeerId) {
       return;
     }
 
-    stopTransport();
-    closePeerConnection();
-    setError(null);
+    teardownLocal();
+
+    const gen = ++callGenRef.current;
+    const session: CallSession = {
+      gen,
+      roomId: currentRoomId,
+      localUserId: currentLocalUserId,
+      remotePeerId: currentRemotePeerId,
+      adapter: currentAdapter,
+      isPolite: currentIsPolite,
+      abortController: new AbortController(),
+      started: false,
+      lastSeq: 0,
+      processedSignalIds: new Set<string>(),
+      processedSignalOrder: [],
+      signalQueue: Promise.resolve(),
+      initPcPromise: null,
+      offerInFlight: null,
+      offerInFlightIsRestart: false,
+      negotiationScheduled: false,
+      pendingOfferRestart: false,
+      pendingOfferNeeded: false,
+      iceRestartInProgress: false,
+      iceRetried: false,
+      ignoredOfferUfrags: new Set<string>(),
+      staleRemoteUfrags: new Set<string>(),
+    };
+
+    sessionRef.current = session;
     activeRef.current = true;
-    iceRetriedRef.current = false;
+    if (mountedRef.current) {
+      setError(null);
+    }
     updateCallState("connecting");
 
-    const pc = await ensurePeerConnection();
-    if (!activeRef.current) {
-      return;
-    }
+    try {
+      const pc = await ensurePeerConnection(session);
+      if (!pc || !isCurrentSession(session)) {
+        return;
+      }
 
-    const currentAdapter = latestRef.current.adapter;
-    if (currentAdapter.subscribe) {
-      unsubscribeRef.current = currentAdapter.subscribe(
-        latestRef.current.roomId,
-        handleIncomingSignal,
-        {
-          userId: latestRef.current.localUserId,
-          afterSeq: lastSeqRef.current,
-          onError: () => {
-            if (activeRef.current && pcRef.current?.connectionState !== "connected") {
-              updateCallState("reconnecting");
-            }
+      if (session.adapter.subscribe) {
+        const unsub = session.adapter.subscribe(
+          session.roomId,
+          (sig) => {
+            handleIncomingSignal(session, sig);
           },
-        },
-      );
-    } else if (currentAdapter.pollSignals) {
-      const poll = async () => {
-        if (!activeRef.current || !currentAdapter.pollSignals) {
+          {
+            userId: session.localUserId,
+            afterSeq: session.lastSeq,
+            onError: () => {
+              if (
+                isCurrentSession(session) &&
+                pcRef.current?.connectionState !== "connected"
+              ) {
+                updateCallState("reconnecting");
+              }
+            },
+          },
+        );
+        if (!isCurrentSession(session)) {
+          try {
+            unsub();
+          } catch {
+            // ignore
+          }
           return;
         }
-        try {
-          const batch = await currentAdapter.pollSignals(
-            latestRef.current.roomId,
-            {
-              userId: latestRef.current.localUserId,
-              afterSeq: lastSeqRef.current,
-            },
-          );
-          for (const sig of batch) {
-            handleIncomingSignal(sig);
+        unsubscribeRef.current = unsub;
+      } else if (session.adapter.pollSignals) {
+        const pollSignalsFn = session.adapter.pollSignals;
+        const poll = async () => {
+          if (!isCurrentSession(session)) {
+            return;
           }
-        } catch {
-          // Best-effort poll; next tick retries.
-        }
-      };
-      void poll();
-      pollTimerRef.current = setInterval(() => {
+          try {
+            const batch = await pollSignalsFn.call(
+              session.adapter,
+              session.roomId,
+              {
+                userId: session.localUserId,
+                afterSeq: session.lastSeq,
+                signal: session.abortController.signal,
+              },
+            );
+            if (!isCurrentSession(session)) {
+              return;
+            }
+            for (const sig of batch) {
+              if (
+                typeof sig.seq === "number" &&
+                sig.seq > session.lastSeq
+              ) {
+                session.lastSeq = sig.seq;
+              }
+              handleIncomingSignal(session, sig);
+            }
+          } catch {
+            // Best-effort poll; next tick retries unless torn down.
+          } finally {
+            if (isCurrentSession(session)) {
+              pollTimerRef.current = setTimeout(() => {
+                pollTimerRef.current = null;
+                void poll();
+              }, pollIntervalMs);
+            }
+          }
+        };
         void poll();
-      }, pollIntervalMs);
-    }
+      } else {
+        throw new Error(
+          "RTC signaling adapter must implement subscribe() or pollSignals().",
+        );
+      }
 
-    if (currentAdapter.heartbeat && heartbeatIntervalMs > 0) {
-      void Promise.resolve(
-        currentAdapter.heartbeat(latestRef.current.roomId, {
-          userId: latestRef.current.localUserId,
-        }),
-      ).catch(() => {});
-      heartbeatTimerRef.current = setInterval(() => {
-        if (activeRef.current && currentAdapter.heartbeat) {
-          void Promise.resolve(
-            currentAdapter.heartbeat(latestRef.current.roomId, {
-              userId: latestRef.current.localUserId,
-            }),
-          ).catch(() => {});
-        }
-      }, heartbeatIntervalMs);
-    }
+      if (session.adapter.heartbeat && heartbeatIntervalMs > 0) {
+        const heartbeatFn = session.adapter.heartbeat;
+        void invokeAdapter(() =>
+          heartbeatFn.call(session.adapter, session.roomId, {
+            userId: session.localUserId,
+          }),
+        );
+        heartbeatTimerRef.current = setInterval(() => {
+          if (isCurrentSession(session)) {
+            void invokeAdapter(() =>
+              heartbeatFn.call(session.adapter, session.roomId, {
+                userId: session.localUserId,
+              }),
+            );
+          }
+        }, heartbeatIntervalMs);
+      }
 
-    // Impolite peer (offerer) initiates negotiation immediately.
-    if (!latestRef.current.isPolite) {
-      await sendOfferInternal(pc);
+      session.started = true;
+
+      if (!isCurrentSession(session)) {
+        return;
+      }
+
+      // Impolite peer (offerer) initiates negotiation immediately.
+      if (!session.isPolite) {
+        await sendOfferInternal(session, pc);
+      }
+    } catch (caught) {
+      if (isCurrentSession(session)) {
+        teardownLocal("failed");
+        reportError(caught);
+      }
     }
   }, [
-    closePeerConnection,
     ensurePeerConnection,
     handleIncomingSignal,
     heartbeatIntervalMs,
+    invokeAdapter,
+    isCurrentSession,
     pollIntervalMs,
+    reportError,
     sendOfferInternal,
-    stopTransport,
+    teardownLocal,
     updateCallState,
   ]);
 
   const hangup = useCallback(() => {
-    const wasActive = activeRef.current;
-    activeRef.current = false;
-    stopTransport();
-
-    const peerId = latestRef.current.remotePeerId;
-    if (wasActive && peerId) {
-      void Promise.resolve(
-        latestRef.current.adapter.sendSignal(latestRef.current.roomId, {
-          toId: peerId,
-          kind: "bye",
-          payload: {},
-        }),
-      ).catch(() => {});
+    const prevSession = teardownLocal("idle");
+    if (!prevSession) {
+      return;
     }
-    if (wasActive && latestRef.current.adapter.leave) {
-      void Promise.resolve(
-        latestRef.current.adapter.leave(
-          latestRef.current.roomId,
-          latestRef.current.localUserId,
+
+    void invokeAdapter(() =>
+      prevSession.adapter.sendSignal(prevSession.roomId, {
+        toId: prevSession.remotePeerId,
+        kind: "bye",
+        payload: {},
+      }),
+    );
+    if (prevSession.adapter.leave) {
+      const leaveFn = prevSession.adapter.leave;
+      void invokeAdapter(() =>
+        leaveFn.call(
+          prevSession.adapter,
+          prevSession.roomId,
+          prevSession.localUserId,
         ),
-      ).catch(() => {});
+      );
     }
-
-    closePeerConnection();
-    updateCallState("idle");
-  }, [closePeerConnection, stopTransport, updateCallState]);
+  }, [invokeAdapter, teardownLocal]);
 
   const reconnect = useCallback(async () => {
+    const session = sessionRef.current;
     const pc = pcRef.current;
-    if (pc && activeRef.current && pc.signalingState !== "closed") {
-      iceRetriedRef.current = false;
+    if (
+      session &&
+      pc &&
+      isCurrentSession(session) &&
+      !isPeerClosed(pc)
+    ) {
+      session.iceRetried = false;
+      session.iceRestartInProgress = true;
       updateCallState("reconnecting");
-      await sendOfferInternal(pc, { iceRestart: true });
+      await sendOfferInternal(session, pc, { iceRestart: true });
       return;
     }
     await start();
-  }, [sendOfferInternal, start, updateCallState]);
+  }, [isCurrentSession, sendOfferInternal, start, updateCallState]);
+
+  const replaceTrackByKind = useCallback(
+    async (kind: "audio" | "video", track: MediaStreamTrack | null) => {
+      const pc = pcRef.current;
+      if (!pc || isPeerClosed(pc)) {
+        return;
+      }
+      const sender = findSender(pc, kind);
+      if (sender) {
+        await sender.replaceTrack(track);
+        return;
+      }
+      if (!track) {
+        return;
+      }
+      const newSender = pc.addTrack(
+        track,
+        latestRef.current.localStream ?? createMediaStream([track]),
+      );
+      if (newSender) {
+        if (kind === "audio") {
+          audioSenderRef.current = newSender;
+        } else {
+          videoSenderRef.current = newSender;
+        }
+      }
+      const session = sessionRef.current;
+      if (
+        session &&
+        isCurrentSession(session) &&
+        session.started &&
+        (pc.localDescription !== null || pc.remoteDescription !== null)
+      ) {
+        scheduleNegotiation(session, pc);
+      }
+    },
+    [findSender, isCurrentSession, scheduleNegotiation],
+  );
 
   const replaceVideoTrack = useCallback(
     async (track: MediaStreamTrack | null) => {
-      const pc = pcRef.current;
-      if (!pc || pc.signalingState === "closed") {
-        return;
-      }
-      const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
-      const videoSender = senders.find((s) => s.track?.kind === "video");
-      if (videoSender) {
-        await videoSender.replaceTrack(track);
-      } else if (track) {
-        pc.addTrack(
-          track,
-          latestRef.current.localStream ?? createMediaStream([track]),
-        );
-      }
+      await replaceTrackByKind("video", track);
     },
-    [],
+    [replaceTrackByKind],
   );
 
   const replaceAudioTrack = useCallback(
     async (track: MediaStreamTrack | null) => {
-      const pc = pcRef.current;
-      if (!pc || pc.signalingState === "closed") {
-        return;
-      }
-      const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
-      const audioSender = senders.find((s) => s.track?.kind === "audio");
-      if (audioSender) {
-        await audioSender.replaceTrack(track);
-      } else if (track) {
-        pc.addTrack(
-          track,
-          latestRef.current.localStream ?? createMediaStream([track]),
-        );
-      }
+      await replaceTrackByKind("audio", track);
     },
-    [],
+    [replaceTrackByKind],
   );
+
+  // Track mount lifecycle before auto-start so React 19 StrictMode remounts
+  // restore mountedRef.current = true before auto-start invokes start().
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      teardownLocal();
+    };
+  }, [teardownLocal]);
 
   // Sync live screenTrack or localStream changes onto an active PeerConnection.
   useEffect(() => {
     const pc = pcRef.current;
-    if (!pc || !activeRef.current || pc.signalingState === "closed") {
+    if (!pc || !activeRef.current || isPeerClosed(pc)) {
       return;
     }
     const videoTrack = screenTrack ?? localStream?.getVideoTracks()[0] ?? null;
     const audioTrack = localStream?.getAudioTracks()[0] ?? null;
-    void replaceVideoTrack(videoTrack);
-    if (audioTrack) {
-      void replaceAudioTrack(audioTrack);
-    }
-  }, [localStream, screenTrack, replaceVideoTrack, replaceAudioTrack]);
+    void replaceVideoTrack(videoTrack).catch(reportError);
+    void replaceAudioTrack(audioTrack).catch(reportError);
+  }, [localStream, screenTrack, replaceVideoTrack, replaceAudioTrack, reportError]);
 
   // Auto-start when enabled and room/peer are available.
   useEffect(() => {
@@ -786,22 +1562,11 @@ export function usePeerCall(options: UsePeerCallOptions): UsePeerCallReturn {
     if (!roomId || !remotePeerId) {
       return;
     }
-    void start();
+    void start().catch(reportError);
     return () => {
       hangup();
     };
-  }, [autoStart, roomId, remotePeerId, start, hangup]);
-
-  // Clean unmount teardown.
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      activeRef.current = false;
-      stopTransport();
-      closePeerConnection();
-    };
-  }, [closePeerConnection, stopTransport]);
+  }, [autoStart, roomId, localUserId, remotePeerId, adapter, start, hangup, reportError]);
 
   return {
     callState,

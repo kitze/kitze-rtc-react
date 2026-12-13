@@ -1,6 +1,6 @@
 {
   "name": "@kitze/rtc-react",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency React 19 WebRTC peer video and audio call hooks, polite/impolite glare handling, ICE/TURN signaling adapter, media device picker, and PeerVideo component",
   "type": "module",
   "sideEffects": false,
